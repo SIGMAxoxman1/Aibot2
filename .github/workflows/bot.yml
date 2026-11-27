@@ -35,6 +35,7 @@ jobs:
   bot:
     runs-on: ubuntu-latest
     timeout-minutes: 355
+
     env:
       BRIDGE_TOKEN: ${{ secrets.BRIDGE_TOKEN }}
       OLLAMA_MODELS: /home/runner/.ollama/models
@@ -42,6 +43,7 @@ jobs:
       MC_PORT: ${{ inputs.mc_port }}
       BOT_NAME: ${{ inputs.bot_name }}
       MODEL: ${{ inputs.model }}
+
     steps:
       - name: 🔑 تأكد من وجود التوكن
         run: |
@@ -73,24 +75,43 @@ jobs:
       - name: 🚀 تشغيل الجسر + Ollama
         run: |
           nohup bash scripts/start.sh > bridge.log 2>&1 &
+
           for i in $(seq 1 120); do
             curl -sf http://localhost:8787/health && break
             sleep 5
           done
-          curl -sf http://localhost:8787/health || { tail -n 80 bridge.log; exit 1; }
+
+          curl -sf http://localhost:8787/health || {
+            tail -n 80 bridge.log
+            exit 1
+          }
 
       - name: 🌐 نفق عام (Cloudflare Quick Tunnel — بدون حساب)
         run: |
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
           chmod +x cloudflared
-          nohup ./cloudflared tunnel --url http://localhost:8787 --no-autoupdate > tunnel.log 2>&1 &
+
+          nohup ./cloudflared tunnel \
+            --url http://localhost:8787 \
+            --no-autoupdate > tunnel.log 2>&1 &
+
           for i in $(seq 1 30); do
             URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log | head -n1 || true)
-            [ -n "$URL" ] && break
+
+            if [ -n "$URL" ]; then
+              break
+            fi
+
             sleep 2
           done
-          [ -n "$URL" ] || { cat tunnel.log; exit 1; }
+
+          [ -n "$URL" ] || {
+            cat tunnel.log
+            exit 1
+          }
+
           echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
+
           {
             echo "## 🤖 البوت شغّال"
             echo ""
@@ -99,26 +120,46 @@ jobs:
             echo "افتح لوحة التحكم على GitHub Pages ← اضغط «اكتشاف تلقائي» وحط التوكن (نفس قيمة السر BRIDGE_TOKEN)."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 📡 نشر الرابط للوحة (branch: bridge-status)
+      - name: "📡 نشر الرابط للوحة (branch: bridge-status)"
         run: |
           publish() {
             git config user.name "mindcraft-bot"
             git config user.email "bot@users.noreply.github.com"
-            rm -rf /tmp/status && mkdir /tmp/status && cd /tmp/status
+
+            rm -rf /tmp/status
+            mkdir /tmp/status
+            cd /tmp/status
+
             git init -q -b bridge-status
-            printf '{"url": %s, "updated": "%s", "run": "%s"}\n' "$1" "$(date -u +%FT%TZ)" "${GITHUB_RUN_ID}" > tunnel.json
-            git add tunnel.json && git commit -qm "bridge status"
-            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
+            printf '{"url": %s, "updated": "%s", "run": "%s"}\n' \
+              "$1" \
+              "$(date -u +%FT%TZ)" \
+              "${GITHUB_RUN_ID}" > tunnel.json
+
+            git add tunnel.json
+            git commit -qm "bridge status"
+
+            git remote add origin \
+              "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
             git push -qf origin bridge-status
           }
+
           publish "\"$TUNNEL_URL\""
 
       - name: ⏳ إبقاء البوت شغّال
         run: |
           END=$(( $(date +%s) + ${{ inputs.minutes }} * 60 ))
+
           while [ "$(date +%s)" -lt "$END" ]; do
             sleep 60
-            curl -sf http://localhost:8787/health >/dev/null || { echo "الجسر وقع!"; tail -n 60 bridge.log; break; }
+
+            curl -sf http://localhost:8787/health >/dev/null || {
+              echo "الجسر وقع!"
+              tail -n 60 bridge.log
+              break
+            }
           done
 
       - name: 🧹 إعلان الإيقاف
@@ -126,9 +167,20 @@ jobs:
         run: |
           git config user.name "mindcraft-bot"
           git config user.email "bot@users.noreply.github.com"
-          rm -rf /tmp/status && mkdir /tmp/status && cd /tmp/status
+
+          rm -rf /tmp/status
+          mkdir /tmp/status
+          cd /tmp/status
+
           git init -q -b bridge-status
-          printf '{"url": null, "updated": "%s"}\n' "$(date -u +%FT%TZ)" > tunnel.json
-          git add tunnel.json && git commit -qm "bridge offline"
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
+          printf '{"url": null, "updated": "%s"}\n' \
+            "$(date -u +%FT%TZ)" > tunnel.json
+
+          git add tunnel.json
+          git commit -qm "bridge offline"
+
+          git remote add origin \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+
           git push -qf origin bridge-status || true
