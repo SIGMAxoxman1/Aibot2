@@ -1,0 +1,15 @@
+{
+  "name": "mindcraft-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "جسر بين لوحة التحكم (GitHub Pages) و Mindcraft + Ollama",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1"
+  }
+}
