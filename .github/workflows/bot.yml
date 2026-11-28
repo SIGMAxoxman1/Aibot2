@@ -14,7 +14,7 @@ on:
       bot_name:
         description: 'اسم البوت'
         required: false
-        default: 'Andy'
+        default: 'Ollama'
       model:
         description: 'موديل Ollama (سيبه فاضي = اختيار تلقائي حسب الرام)'
         required: false
@@ -76,15 +76,34 @@ jobs:
         run: |
           nohup bash scripts/start.sh > bridge.log 2>&1 &
 
-          for i in $(seq 1 120); do
-            curl -sf http://localhost:8787/health && break
+          # 1) الجسر نفسه (بعد تحميل الموديل ممكن ياخد كام دقيقة)
+          for i in $(seq 1 180); do
+            curl -sf http://localhost:8787/health >/dev/null && break
             sleep 5
           done
 
           curl -sf http://localhost:8787/health || {
-            tail -n 80 bridge.log
+            echo "::error::الجسر ماشتغلش"
+            tail -n 120 bridge.log
             exit 1
           }
+
+          # 2) MindServer + Ollama لازم يبقوا جاهزين فعلاً (وإلا اللوحة تقول: MindServer لسه مش جاهز)
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:8787/ready >/dev/null && break
+            sleep 3
+          done
+
+          if ! curl -sf http://localhost:8787/ready >/dev/null; then
+            echo "::error::MindServer أو Ollama مش جاهزين — السجل:"
+            curl -s http://localhost:8787/ready || true
+            echo
+            tail -n 150 bridge.log
+            exit 1
+          fi
+
+          echo "✅ الجسر + MindServer + Ollama جاهزين"
+          curl -s http://localhost:8787/health; echo
 
       - name: 🌐 نفق عام (Cloudflare Quick Tunnel — بدون حساب)
         run: |
@@ -159,6 +178,13 @@ jobs:
               tail -n 60 bridge.log
               break
             }
+
+            # كل 5 دقايق اطبع آخر سطور السجل عشان تشوف البوت بيعمل إيه
+            if [ $(( ($(date +%s) / 60) % 5 )) -eq 0 ]; then
+              echo "--- $(date -u +%T) ---"
+              curl -s http://localhost:8787/health; echo
+              tail -n 8 bridge.log
+            fi
           done
 
       - name: 🧹 إعلان الإيقاف
