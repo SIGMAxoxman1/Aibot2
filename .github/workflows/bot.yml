@@ -123,14 +123,13 @@ jobs:
       - name: "📡 نشر الرابط للوحة (branch: bridge-status)"
         run: |
           publish() {
-            git config user.name "mindcraft-bot"
-            git config user.email "bot@users.noreply.github.com"
-
             rm -rf /tmp/status
             mkdir /tmp/status
             cd /tmp/status
 
             git init -q -b bridge-status
+            git config --local user.name "mindcraft-bot"
+            git config --local user.email "bot@users.noreply.github.com"
 
             printf '{"url": %s, "updated": "%s", "run": "%s"}\n' \
               "$1" \
@@ -165,14 +164,13 @@ jobs:
       - name: 🧹 إعلان الإيقاف
         if: always()
         run: |
-          git config user.name "mindcraft-bot"
-          git config user.email "bot@users.noreply.github.com"
-
           rm -rf /tmp/status
           mkdir /tmp/status
           cd /tmp/status
 
           git init -q -b bridge-status
+          git config --local user.name "mindcraft-bot"
+          git config --local user.email "bot@users.noreply.github.com"
 
           printf '{"url": null, "updated": "%s"}\n' \
             "$(date -u +%FT%TZ)" > tunnel.json
