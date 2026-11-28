@@ -66,12 +66,12 @@ function recommendModel() {
 const DEFAULT_MODEL = process.env.MODEL || recommendModel();
 
 // إصدارات بروتوكول بديلة نجرّبها تلقائيًا لو السيرفر رفض الإصدار (مثلاً سيرفر 26.2 والمكتبة بتدعم لحد 26.1)
-const VERSION_CHAIN = (process.env.MC_FALLBACK_VERSIONS || '1.21.4,26.1,1.21.1,1.20.4,1.19.4')
+const VERSION_CHAIN = (process.env.MC_FALLBACK_VERSIONS || '1.21.8,1.21.4,1.21.1,1.20.4,1.19.4')
   .split(',')
   .map((v) => v.trim())
   .filter(Boolean);
 const VERSION_FAIL_RE =
-  /Version Mismatch|No data available for version|outdated (client|server)|multiplayer\.disconnect\.(outdated|incompatible)|unsupported protocol|incompatible client/i;
+  /Version Mismatch|No data available for version|outdated (client|server)|multiplayer\.disconnect\.(outdated|incompatible)|unsupported protocol|incompatible client|Server version .* is not supported|Unsupported protocol version/i;
 
 // "العقل": شات مع الذكاء الاصطناعي من غير ما يدخل سيرفر
 const brain = createBrain({
