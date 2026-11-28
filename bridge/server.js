@@ -15,6 +15,7 @@ import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
 import { io as ioClient } from 'socket.io-client';
 import { parseIntent } from './intent.js';
+import { createBrain } from './brain.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -63,6 +64,22 @@ function recommendModel() {
   return 'qwen3:1.7b';
 }
 const DEFAULT_MODEL = process.env.MODEL || recommendModel();
+
+// إصدارات بروتوكول بديلة نجرّبها تلقائيًا لو السيرفر رفض الإصدار (مثلاً سيرفر 26.2 والمكتبة بتدعم لحد 26.1)
+const VERSION_CHAIN = (process.env.MC_FALLBACK_VERSIONS || '1.21.4,26.1,1.21.1,1.20.4,1.19.4')
+  .split(',')
+  .map((v) => v.trim())
+  .filter(Boolean);
+const VERSION_FAIL_RE =
+  /Version Mismatch|No data available for version|outdated (client|server)|multiplayer\.disconnect\.(outdated|incompatible)|unsupported protocol|incompatible client/i;
+
+// "العقل": شات مع الذكاء الاصطناعي من غير ما يدخل سيرفر
+const brain = createBrain({
+  ollamaUrl: OLLAMA_URL,
+  historyFile: path.join(ROOT, '.brain-history.json'),
+  log: (t) => pushLog('brain', t),
+});
+const BRAIN_NAME = 'AI';
 
 // ---------- Token ----------
 const tokenFile = path.join(ROOT, '.bridge-token');
@@ -142,6 +159,7 @@ function pushLog(source, text) {
     if (logs.length > 400) logs.shift();
     console.log(`[${source}] ${entry.text}`); // يظهر في bridge.log عشان تشخيص الـ Workflow
     io.emit('log', entry);
+    if (source === 'mindcraft') onMindcraftLine(entry.text);
   }
 }
 
@@ -164,6 +182,7 @@ function bridgeInfo() {
     embedModel: EMBED_MODEL,
     catalog: CATALOG,
     mindserver: msConnected,
+    brain: { ready: brainReady, model: brainModel },
     env: process.env.CODESPACES ? 'codespaces' : process.env.GITHUB_ACTIONS ? 'actions' : 'local',
   };
 }
@@ -248,6 +267,7 @@ function attachMindServer(host) {
   });
   ms.on('agents-status', (list) => {
     agents = list || [];
+    if (agents.some((a) => a.in_game)) joinCtx = null; // دخل بنجاح
     io.emit('agents', agents);
   });
   ms.on('state-update', (s) => {
@@ -413,6 +433,50 @@ function emitCreate(settings) {
   });
 }
 
+// ---------- اكتشاف رفض الإصدار وتجربة إصدار بديل تلقائيًا ----------
+let joinCtx = null; // { o, tried:Set, retrying, lastRetryAt }
+let brainReady = false;
+let brainModel = null;
+
+function onMindcraftLine(line) {
+  if (!joinCtx) return;
+  const m = line.match(/\[aibot2\] client-version=(\S+)/);
+  if (m) {
+    joinCtx.tried.add(m[1]);
+    return;
+  }
+  if (VERSION_FAIL_RE.test(line)) tryNextVersion(line).catch((e) => pushLog('bridge', `⚠️ إعادة المحاولة فشلت: ${e.message}`));
+}
+
+async function tryNextVersion(reason) {
+  const ctx = joinCtx;
+  if (!ctx || ctx.retrying || Date.now() - ctx.lastRetryAt < 8000) return;
+  ctx.retrying = true;
+  ctx.lastRetryAt = Date.now();
+  try {
+    const next = VERSION_CHAIN.find((v) => !ctx.tried.has(v));
+    const name = ctx.o.name;
+    if (!next) {
+      leaveBot(name);
+      joinCtx = null;
+      pushChat(
+        'system',
+        `❌ السيرفر ${ctx.o.host} رفض كل إصدارات البروتوكول اللي جرّبتها (${[...ctx.tried].join(', ')}). غالباً السيرفر على إصدار جديد جداً ومفيهوش ViaVersion. وقفت المحاولات — تقدر تكلّم الذكاء الاصطناعي عادي في الشات من غير سيرفر.`,
+      );
+      pushLog('bridge', `كل الإصدارات اتجرّبت وفشلت: ${reason}`);
+      return;
+    }
+    ctx.tried.add(next);
+    pushChat('system', `🔁 السيرفر رفض الإصدار — بجرّب بروتوكول ${next} ...`);
+    pushLog('bridge', `retry join with version ${next} (${reason.slice(0, 120)})`);
+    ms?.emit('destroy-agent', name);
+    await sleep(3000);
+    await joinBot({ ...ctx.o, version: next, _retry: true });
+  } finally {
+    ctx.retrying = false;
+  }
+}
+
 async function joinBot(o = {}) {
   if (!ms?.connected) {
     pushChat('system', '⏳ MindServer بيجهز، بستناه...');
@@ -438,6 +502,10 @@ async function joinBot(o = {}) {
     ms?.emit('destroy-agent', name);
     await sleep(2500);
   }
+
+  // سياق الدخول: بنفتكر الإصدارات اللي جرّبناها عشان نجرّب غيرها لو السيرفر رفض
+  if (!o._retry) joinCtx = { o: { ...o, name, host, port, model }, tried: new Set(), retrying: false, lastRetryAt: 0 };
+  if (joinCtx && o.version && o.version !== 'auto') joinCtx.tried.add(String(o.version));
 
   const settings = {
     profile: buildProfile(name, model),
@@ -473,17 +541,42 @@ function pickAgent(name) {
   return (agents.find((a) => a.in_game) || agents[0])?.name || null;
 }
 
+// رسالة تبدأ بـ ai: أو /ai أو @ai تروح للعقل حتى لو البوت جوه اللعبة
+const FORCE_BRAIN_RE = /^\s*(?:\/?ai|\/?brain|@ai)\s*[:：,،]?\s+/i;
+
+async function askBrain({ text, from, model, inGame }) {
+  const useModel = String(model || DEFAULT_MODEL).trim();
+  let slow = setTimeout(() => pushChat('system', '💭 بفكر... (الموديل على CPU ممكن ياخد شوية)'), 6000);
+  try {
+    await ensureModel(useModel);
+    const reply = await brain.chat({ text, model: useModel, botName: BRAIN_NAME, inGame, from });
+    brainReady = true;
+    brainModel = useModel;
+    pushChat('bot', reply, { agent: BRAIN_NAME });
+    return { ok: true, brain: true };
+  } catch (e) {
+    const msg = e?.name === 'TimeoutError' ? 'الموديل اتأخر جداً في الرد' : e.message;
+    pushChat('system', `❌ العقل مردش: ${msg}`);
+    return { ok: false, error: msg };
+  } finally {
+    clearTimeout(slow);
+  }
+}
+
 async function handleSay({ name, message, from, opts }) {
-  const text = String(message || '').trim().slice(0, 500);
+  let text = String(message || '').trim().slice(0, 500);
   if (!text) return { ok: false, error: 'رسالة فاضية' };
   const sender = cleanName(from || 'ADMIN');
   pushChat('user', text, { from: sender });
 
-  const intent = parseIntent(text);
+  const forced = FORCE_BRAIN_RE.test(text);
+  if (forced) text = text.replace(FORCE_BRAIN_RE, '').trim() || text;
+
+  const intent = forced ? null : parseIntent(text);
   if (intent?.type === 'join') {
     try {
       const r = await joinBot({ ...(opts || {}), host: intent.host, port: intent.port, name: name || opts?.name });
-      pushChat('system', `تمام! بحاول ادخل ${r.host}:${r.port} ...`);
+      pushChat('system', `تمام! بحاول ادخل ${r.host}:${r.port} ... (تقدر تكمّل كلامك معايا هنا في الأثناء)`);
       return { ok: true, intent: 'join' };
     } catch (e) {
       pushChat('system', `❌ ${e.message}`);
@@ -492,22 +585,45 @@ async function handleSay({ name, message, from, opts }) {
   }
   if (intent?.type === 'leave') {
     const left = leaveBot(pickAgent(name));
-    pushChat('system', left.length ? `👋 خرّجت ${left.join(', ')} من السيرفر` : 'مفيش بوت شغال أصلاً');
+    joinCtx = null;
+    pushChat('system', left.length ? `👋 خرّجت ${left.join(', ')} من السيرفر — لسه موجود معاك هنا في الشات` : 'مفيش بوت شغال أصلاً');
     return { ok: true, intent: 'leave' };
   }
 
   const target = pickAgent(name);
   const agent = agents.find((a) => a.name === target);
-  if (!agent) {
-    pushChat('system', 'مفيش بوت دلوقتي. قولي مثلاً: «ادخل السيرفر mc.example.com:25565»');
-    return { ok: false, error: 'no-agent' };
+
+  // البوت جوه اللعبة → الرسالة تروح له (إلا لو طلبت العقل صراحةً)
+  if (agent?.in_game && !forced) {
+    ms?.emit('send-message', target, { from: sender, message: text });
+    return { ok: true };
   }
-  if (!agent.in_game) {
-    pushChat('system', `${target} لسه بيدخل اللعبة، استنى لحظة...`);
-    return { ok: false, error: 'not-in-game' };
+
+  // غير كده (مفيش بوت / لسه بيدخل / السيرفر رافضه) → الذكاء الاصطناعي بيرد مباشرة
+  return askBrain({ text, from: sender, model: opts?.model, inGame: !!agent?.in_game });
+}
+
+// ---------- تشغيل العقل تلقائيًا (دايمًا شغال حتى من غير سيرفر) ----------
+async function bootBrain() {
+  while (!shuttingDown) {
+    await refreshOllama();
+    if (ollama.running) break;
+    await sleep(5000);
   }
-  ms?.emit('send-message', target, { from: sender, message: text });
-  return { ok: true };
+  try {
+    await ensureModel(DEFAULT_MODEL);
+    await warmModel(DEFAULT_MODEL);
+    brainModel = DEFAULT_MODEL;
+    brainReady = true;
+    pushLog('brain', `🧠 العقل جاهز (${DEFAULT_MODEL}) — تقدر تكلّمه من غير سيرفر`);
+    io.emit('bridge:info', bridgeInfo());
+  } catch (e) {
+    pushLog('brain', `⚠️ تجهيز العقل فشل: ${e.message} (هيتجهز أول رسالة)`);
+  }
+  // إبقاء الموديل في الرام
+  setInterval(() => {
+    if (ollama.running && brainReady) warmModel(brainModel || DEFAULT_MODEL).catch(() => {});
+  }, 20 * 60 * 1000);
 }
 
 // ---------- دخول تلقائي (للـ Workflow) ----------
@@ -586,6 +702,7 @@ io.on('connection', (socket) => {
   );
   socket.on('chat:clear', () => {
     chat.length = 0;
+    brain.clear();
     io.emit('chat:cleared');
   });
 });
@@ -606,6 +723,7 @@ server.listen(PORT, '0.0.0.0', () => {
 
 startMindcraft();
 connectMindServer();
+bootBrain();
 
 function shutdown() {
   shuttingDown = true;

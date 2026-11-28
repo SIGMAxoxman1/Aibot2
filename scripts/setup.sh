@@ -24,6 +24,8 @@ echo "▶ [2/6] تحميل Mindcraft الأصلي"
 if [ ! -d mindcraft/.git ]; then
   git clone --depth 1 https://github.com/mindcraft-bots/mindcraft.git mindcraft
 else
+  # الباتشات القديمة بتعمل تعارض مع pull → نرجّع الملفات الأصلية ونعيد تطبيق الباتش بعد كده
+  git -C mindcraft reset --hard -q || true
   git -C mindcraft pull --ff-only || true
 fi
 
