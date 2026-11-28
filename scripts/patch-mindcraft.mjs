@@ -119,6 +119,40 @@ function patchMindcraft() {
   console.log('patch: اتعدّل mindcraft.js (تسجيل الإصدار الصح للبوت) ✅');
 }
 
+// ---------------------------------------------------------------
+// 3) mcdata.js — ⭐ السبب الحقيقي لخطأ "Server version '26.1.2' is not supported" ⭐
+//    في Mindcraft الأصلي: `let mc_version = settings.minecraft_version;` بتتنفّذ وقت تحميل الملف،
+//    ووقتها settings لسه فاضية (بتتملي بعد الاتصال بـ MindServer) => mc_version = undefined
+//    => initBot بيمسح options.version => minecraft-protocol autoVersion بيعمل ping ويقرأ 26.1.2 ويقع.
+//    الحل: نقرأ الإصدار من settings وقت initBot، ولو لسه auto نستخدم إصدار ثابت (مش autoVersion أبدًا).
+// ---------------------------------------------------------------
+const MARK3 = '// AIBOT2-PATCH-3';
+
+function patchMcdata() {
+  const file = 'mindcraft/src/utils/mcdata.js';
+  if (!fs.existsSync(file)) return console.log('patch: mcdata.js مش موجود، تخطي');
+  let s = fs.readFileSync(file, 'utf8');
+  if (s.includes(MARK3)) return console.log('patch: mcdata.js متعدّل قبل كده ✅');
+  const needle = 'export function initBot(username) {';
+  if (!s.includes(needle)) return console.log('⚠️ patch: مش لاقي initBot في mcdata.js (Mindcraft اتغيّر؟)');
+  s = s.replace(
+    needle,
+    `${needle}
+    ${MARK3}
+    // الإعدادات بتوصل بعد تحميل الملف، فلازم نقراها هنا مش وقت الاستيراد
+    {
+        const v = settings.minecraft_version;
+        if (v && v !== 'auto') mc_version = String(v);
+        else if (!mc_version || mc_version === 'auto')
+            mc_version = process.env.MC_DEFAULT_VERSION || '1.21.1'; // ما نسيبش autoVersion يعمل ping (بيفشل مع 26.x)
+        console.log(\`[aibot2] initBot → client version \${mc_version}\`);
+    }`,
+  );
+  fs.writeFileSync(file, s);
+  console.log('patch: اتعدّل mcdata.js (إصلاح الإصدار الفاضي → autoVersion) ✅');
+}
+
 patchOllama();
 patchMcServer();
 patchMindcraft();
+patchMcdata();
