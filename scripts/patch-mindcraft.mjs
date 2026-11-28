@@ -20,47 +20,64 @@ function patchOllama() {
 }
 
 // ---------------------------------------------------------------
-// 2) mcserver.js: مشكلة "No data available for version 26.2"
-//    السيرفر بيقول إن إصداره 26.2 (أحدث من اللي minecraft-protocol بيدعمه).
-//    Mindcraft الأصلي بيرمي Error ويكمّل بـ version=auto => الوكيل بيقع في حلقة.
-//    الحل: لو الإصدار مش مدعوم (أو حددنا إصدار يدوي) نستخدم إصدار عميل مدعوم
-//    (السيرفرات اللي عليها ViaVersion/ViaBackwards بتقبل عملاء أقدم) من غير ما نرمي Error.
-//    الجسر بيجرّب إصدارات بديلة تلقائيًا لو السيرفر رفض (انظر bridge/server.js).
+// 2) mcserver.js + mindcraft.js: سيرفرات إصدارها أحدث من المدعوم (26.x) / ping بيرجّع -1
+//
+//    ⚠️ سبب المشكلة القديمة ("Unsupported protocol version '-1'" و "Server version '26.1.2' is not supported"):
+//    Mindcraft بيسجّل إعدادات البوت في MindServer (registerAgent) *قبل* ما يستدعي getServer،
+//    وبعدين بيعدّل settings.minecraft_version في نسخة محلية بس. البوت (agent process) بيقرأ إعداداته
+//    من MindServer => بيشوف "auto" => minecraft-protocol بيعمل ping بنفسه ويرجع -1 / 26.1.2 ويقع.
+//    الحل: (1) getServer ما يرميش Error ويرجّع إصدار عميل مدعوم دايمًا،
+//          (2) createAgent بيعيد تسجيل الإعدادات بالإصدار الصح قبل تشغيل البوت.
+//    لازم السيرفر يكون عليه ViaVersion/ViaBackwards.
 // ---------------------------------------------------------------
-const MARK = '// AIBOT2-PATCH';
-function patchMcServer() {
-  const file = 'mindcraft/src/mindcraft/mcserver.js';
-  if (!fs.existsSync(file)) return console.log('patch: mcserver.js مش موجود، تخطي');
-  let s = fs.readFileSync(file, 'utf8');
-  if (s.includes(MARK)) return console.log('patch: mcserver.js متعدّل قبل كده ✅');
+const MARK = '// AIBOT2-PATCH-2';
 
-  // مهلة الـ ping ثانية واحدة قليلة على سيرفرات الشبكات الكبيرة → بنخليها 6 ثواني
-  s = s.replace('serverInfo(host, port, 1000, true)', 'serverInfo(host, port, 6000, true)');
-
-  const startKey = 'serverString = `(Host:';
-  const i = s.indexOf(startKey);
-  if (i < 0) return console.log('⚠️ patch: مش لاقي المكان المناسب في mcserver.js (Mindcraft اتغيّر؟)');
-
-  const tail = `serverString = \`(Host: \${server.host}, Port: \${server.port}, Version: \${server.version})\`;
+const NEW_GET_SERVER = `export async function getServer(host, port, version) {
     ${MARK}
+    // الإصدارات المدعومة فعلاً = اللي mineflayer بيدعمها (أضيق من minecraft-protocol: مثلاً لحد 1.21.8 بس)
+    const mf = mineflayer.latestSupportedVersion ? mineflayer : (mineflayer.default || mineflayer);
+    const SUPPORTED = mc.supportedVersions.filter(v => {
+        try {
+            const ver = minecraftData(v)?.version;
+            if (!ver) return false;
+            if (mf.latestSupportedVersion && ver['>'](mf.latestSupportedVersion)) return false;
+            if (mf.oldestSupportedVersion && ver['<'](mf.oldestSupportedVersion)) return false;
+            return true;
+        } catch { return false; }
+    });
     const isSupported = (v) =>
-        !!v && mc.supportedVersions.some(s => v === s || (v.startsWith(s) && v.charAt(s.length) === '.'));
-    const FALLBACKS = (process.env.MC_FALLBACK_VERSIONS || '1.21.4,26.1,1.21.1,1.20.4,1.19.4')
+        !!v && SUPPORTED.some(s => v === s || (String(v).startsWith(s) && String(v).charAt(s.length) === '.'));
+    const FALLBACKS = (process.env.MC_FALLBACK_VERSIONS || '1.21.8,1.21.4,1.21.1,1.20.4,1.19.4')
         .split(',').map(x => x.trim()).filter(Boolean);
+    const explicit = !!version && version !== 'auto';
 
+    let server = null;
+    if (port == -1) {
+        console.log(\`No port provided. Searching for LAN server on host \${host}...\`);
+        await findServers(host, true).then((servers) => { if (servers.length > 0) server = servers[0]; });
+        if (server == null) throw new Error(\`No server found on LAN.\`);
+    } else {
+        server = await serverInfo(host, port, 8000, true);
+        if (server == null) {
+            // الـ ping فشل/اتأخر (سيرفرات الشبكات الكبيرة): ما نوقفش، نكمّل بالإصدار البديل
+            console.log(\`[aibot2] ping فشل لـ \${host}:\${port} — هكمّل بدون معلومات الإصدار\`);
+            server = { host, port, name: '', ping: 0, version: null };
+        }
+    }
+
+    const serverString = \`(Host: \${server.host}, Port: \${server.port}, Version: \${server.version})\`;
     let clientVersion;
-    if (version && version !== 'auto') {
-        // إصدار محدد يدويًا: نستخدمه حتى لو السيرفر بيعلن إصدار تاني (ViaVersion)
+    if (explicit) {
         if (!isSupported(version))
-            throw new Error(\`Requested client version \${version} is unsupported. Supported: \${mc.supportedVersions.join(', ')}.\`);
-        clientVersion = version;
-        if (server.version !== version)
-            console.log(\`[aibot2] السيرفر بيعلن \${server.version} بس هندخل ببروتوكول \${version}\`);
+            throw new Error(\`Requested client version \${version} is unsupported. Supported: \${SUPPORTED.join(', ')}.\`);
+        clientVersion = String(version);
+        if (server.version !== clientVersion)
+            console.log(\`[aibot2] السيرفر بيعلن \${server.version} بس هندخل ببروتوكول \${clientVersion}\`);
     } else if (isSupported(server.version)) {
         clientVersion = server.version;
     } else {
-        clientVersion = FALLBACKS.find(isSupported) || mc.supportedVersions[mc.supportedVersions.length - 1];
-        console.log(\`[aibot2] إصدار السيرفر \${server.version} مش مدعوم في المكتبة → هدخل ببروتوكول \${clientVersion} (لازم السيرفر يدعم ViaVersion)\`);
+        clientVersion = FALLBACKS.find(isSupported) || SUPPORTED[SUPPORTED.length - 1];
+        console.log(\`[aibot2] إصدار السيرفر \${server.version} مش مدعوم → هدخل ببروتوكول \${clientVersion} (لازم ViaVersion/ViaBackwards)\`);
     }
     console.log(\`[aibot2] client-version=\${clientVersion}\`);
     console.log(\`MC server found. \${serverString}\`);
@@ -69,10 +86,39 @@ function patchMcServer() {
     return server;
 }
 `;
-  s = s.slice(0, i) + tail;
+
+function patchMcServer() {
+  const file = 'mindcraft/src/mindcraft/mcserver.js';
+  if (!fs.existsSync(file)) return console.log('patch: mcserver.js مش موجود، تخطي');
+  let s = fs.readFileSync(file, 'utf8');
+  if (s.includes(MARK)) return console.log('patch: mcserver.js متعدّل قبل كده ✅');
+  const i = s.indexOf('export async function getServer(');
+  if (i < 0) return console.log('⚠️ patch: مش لاقي getServer في mcserver.js (Mindcraft اتغيّر؟)');
+  // نقطع من بداية الدالة (حتى لو كانت متعدّلة بالباتش القديم) ونحط الدالة الجديدة
+  const j = s.lastIndexOf('/**', i);
+  const cut = j >= 0 && s.slice(j, i).indexOf('*/') >= 0 && !/\n\s*export /.test(s.slice(j, i)) ? j : i;
+  s = s.slice(0, cut) + NEW_GET_SERVER;
+  if (!s.includes("import * as mineflayer from 'mineflayer'"))
+    s = "import * as mineflayer from 'mineflayer';\nimport minecraftData from 'minecraft-data';\n" + s;
   fs.writeFileSync(file, s);
-  console.log('patch: اتعدّل mcserver.js (دعم إصدارات السيرفر الأحدث) ✅');
+  console.log('patch: اتعدّل mcserver.js (getServer) ✅');
+}
+
+function patchMindcraft() {
+  const file = 'mindcraft/src/mindcraft/mindcraft.js';
+  if (!fs.existsSync(file)) return console.log('patch: mindcraft.js مش موجود، تخطي');
+  let s = fs.readFileSync(file, 'utf8');
+  if (s.includes(MARK)) return console.log('patch: mindcraft.js متعدّل قبل كده ✅');
+  const needle = 'settings.minecraft_version = server.version;';
+  if (!s.includes(needle)) return console.log('⚠️ patch: مش لاقي المكان المناسب في mindcraft.js (Mindcraft اتغيّر؟)');
+  s = s.replace(
+    needle,
+    `${needle}\n            ${MARK}\n            // لازم نعيد تسجيل الإعدادات في MindServer، لأن البوت بيقراها من هناك مش من النسخة المحلية\n            registerAgent(settings, viewer_port);`,
+  );
+  fs.writeFileSync(file, s);
+  console.log('patch: اتعدّل mindcraft.js (تسجيل الإصدار الصح للبوت) ✅');
 }
 
 patchOllama();
 patchMcServer();
+patchMindcraft();
